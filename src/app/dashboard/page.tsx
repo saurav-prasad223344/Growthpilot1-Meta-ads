@@ -112,19 +112,30 @@ function DashboardContent() {
     try {
       const base64 = await resizeImage(file);
       setUploadProgress(70);
-      // Store base64 directly in profiles table — no storage bucket required
-      const { error: dbErr } = await supabase.from("profiles").upsert({
-        id: user.id,
-        profile_picture_url: base64,
-        updated_at: new Date().toISOString()
-      }, { onConflict: "id" });
-      if (dbErr) {
-        console.error("Profile DB error:", dbErr);
-        showToast("❌ Upload failed: " + dbErr.message);
+
+      // Get current session token to pass as auth header
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!session) { showToast("❌ Session expired. Please log in again."); setUploadingPhoto(false); return; }
+
+      // Call server-side API — bypasses RLS using service role key
+      const res = await fetch("/api/upload-avatar", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${session.access_token}`,
+        },
+        body: JSON.stringify({ base64, userId: user.id }),
+      });
+
+      const result = await res.json();
+
+      if (!res.ok || result.error) {
+        console.error("Upload avatar API error:", result.error);
+        showToast("❌ Upload failed: " + result.error);
       } else {
         setAvatarUrl(base64);
         setUploadProgress(100);
-        showToast("✅ Profile picture updated!");
+        showToast("✅ Photo uploaded successfully!");
       }
     } catch (err) {
       showToast("❌ Could not process image. Try another file.");
