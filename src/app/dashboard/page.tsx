@@ -80,35 +80,66 @@ function DashboardContent() {
   const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !user) return;
+    // Reset input so same file can be re-selected
+    e.target.value = "";
     if (file.size > 5 * 1024 * 1024) { showToast("❌ File too large. Max 5MB."); return; }
     if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) { showToast("❌ Only JPG, PNG, WebP allowed."); return; }
     setUploadingPhoto(true);
-    setUploadProgress(30);
-    const filePath = `${user.id}.${file.name.split(".").pop()}`;
-    const { error: upErr } = await supabase.storage.from("profile-pictures").upload(filePath, file, { upsert: true });
-    if (upErr) { showToast("❌ Upload failed: " + upErr.message); setUploadingPhoto(false); return; }
+    setUploadProgress(20);
+    // Use user-id subfolder so RLS path check works: profile-pictures/{user_id}/{user_id}.ext
+    const ext = file.name.split(".").pop();
+    const filePath = `${user.id}/${user.id}.${ext}`;
+    setUploadProgress(40);
+    const { error: upErr } = await supabase.storage
+      .from("profile-pictures")
+      .upload(filePath, file, { upsert: true, contentType: file.type });
+    if (upErr) {
+      console.error("Storage upload error:", upErr);
+      showToast("❌ Upload failed: " + upErr.message);
+      setUploadingPhoto(false);
+      setUploadProgress(0);
+      return;
+    }
     setUploadProgress(70);
     const { data: urlData } = supabase.storage.from("profile-pictures").getPublicUrl(filePath);
     const url = urlData.publicUrl;
-    await supabase.from("profiles").update({ profile_picture_url: url, updated_at: new Date().toISOString() }).eq("id", user.id);
-    setAvatarUrl(url);
+    // Use upsert so it works whether a profiles row exists or not
+    const { error: dbErr } = await supabase.from("profiles").upsert({
+      id: user.id,
+      profile_picture_url: url,
+      updated_at: new Date().toISOString()
+    }, { onConflict: "id" });
+    if (dbErr) {
+      console.error("Profile DB error:", dbErr);
+      showToast("❌ Saved photo but DB update failed: " + dbErr.message);
+    } else {
+      setAvatarUrl(url);
+      showToast("✅ Profile picture updated!");
+    }
     setUploadProgress(100);
     setTimeout(() => { setUploadingPhoto(false); setUploadProgress(0); }, 800);
-    showToast("✅ Profile picture updated!");
   };
 
   const handleSaveProfile = async () => {
     if (!user) return;
     setEditLoading(true);
     setEditMsg(null);
-    const { error } = await supabase.from("profiles").update({
-      full_name: editName, email: editEmail, phone: editPhone,
-      bio: editBio, date_of_birth: editDob || null, updated_at: new Date().toISOString()
-    }).eq("id", user.id);
-    if (error) { setEditMsg({ type: "error", text: "Failed to save: " + error.message }); }
-    else {
+    // upsert handles both first-time INSERT and subsequent UPDATE — avoids RLS new-row errors
+    const { error } = await supabase.from("profiles").upsert({
+      id: user.id,
+      full_name: editName,
+      email: editEmail,
+      phone: editPhone,
+      bio: editBio,
+      date_of_birth: editDob || null,
+      updated_at: new Date().toISOString()
+    }, { onConflict: "id" });
+    if (error) {
+      console.error("Profile save error:", error);
+      setEditMsg({ type: "error", text: "Failed to save: " + error.message });
+    } else {
       setProfile((p: any) => ({ ...p, full_name: editName, email: editEmail, phone: editPhone, bio: editBio, date_of_birth: editDob }));
-      setEditMsg({ type: "success", text: "Profile updated successfully!" });
+      setEditMsg({ type: "success", text: "✅ Profile updated successfully!" });
       setTimeout(() => { setShowEditProfile(false); setEditMsg(null); }, 1500);
     }
     setEditLoading(false);
