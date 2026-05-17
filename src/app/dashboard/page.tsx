@@ -80,43 +80,56 @@ function DashboardContent() {
   const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !user) return;
-    // Reset input so same file can be re-selected
     e.target.value = "";
     if (file.size > 5 * 1024 * 1024) { showToast("❌ File too large. Max 5MB."); return; }
     if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) { showToast("❌ Only JPG, PNG, WebP allowed."); return; }
     setUploadingPhoto(true);
-    setUploadProgress(20);
-    // Use user-id subfolder so RLS path check works: profile-pictures/{user_id}/{user_id}.ext
-    const ext = file.name.split(".").pop();
-    const filePath = `${user.id}/${user.id}.${ext}`;
-    setUploadProgress(40);
-    const { error: upErr } = await supabase.storage
-      .from("profile-pictures")
-      .upload(filePath, file, { upsert: true, contentType: file.type });
-    if (upErr) {
-      console.error("Storage upload error:", upErr);
-      showToast("❌ Upload failed: " + upErr.message);
-      setUploadingPhoto(false);
-      setUploadProgress(0);
-      return;
+    setUploadProgress(30);
+
+    // Resize image client-side using Canvas (no Supabase storage needed)
+    const resizeImage = (f: File): Promise<string> =>
+      new Promise((resolve, reject) => {
+        const img = new Image();
+        const reader = new FileReader();
+        reader.onload = (ev) => {
+          img.src = ev.target?.result as string;
+          img.onload = () => {
+            const MAX = 300;
+            let w = img.width, h = img.height;
+            if (w > h) { h = Math.round((h * MAX) / w); w = MAX; }
+            else { w = Math.round((w * MAX) / h); h = MAX; }
+            const canvas = document.createElement("canvas");
+            canvas.width = w; canvas.height = h;
+            canvas.getContext("2d")!.drawImage(img, 0, 0, w, h);
+            resolve(canvas.toDataURL("image/jpeg", 0.85));
+          };
+          img.onerror = reject;
+        };
+        reader.onerror = reject;
+        reader.readAsDataURL(f);
+      });
+
+    try {
+      const base64 = await resizeImage(file);
+      setUploadProgress(70);
+      // Store base64 directly in profiles table — no storage bucket required
+      const { error: dbErr } = await supabase.from("profiles").upsert({
+        id: user.id,
+        profile_picture_url: base64,
+        updated_at: new Date().toISOString()
+      }, { onConflict: "id" });
+      if (dbErr) {
+        console.error("Profile DB error:", dbErr);
+        showToast("❌ Upload failed: " + dbErr.message);
+      } else {
+        setAvatarUrl(base64);
+        setUploadProgress(100);
+        showToast("✅ Profile picture updated!");
+      }
+    } catch (err) {
+      showToast("❌ Could not process image. Try another file.");
+      console.error(err);
     }
-    setUploadProgress(70);
-    const { data: urlData } = supabase.storage.from("profile-pictures").getPublicUrl(filePath);
-    const url = urlData.publicUrl;
-    // Use upsert so it works whether a profiles row exists or not
-    const { error: dbErr } = await supabase.from("profiles").upsert({
-      id: user.id,
-      profile_picture_url: url,
-      updated_at: new Date().toISOString()
-    }, { onConflict: "id" });
-    if (dbErr) {
-      console.error("Profile DB error:", dbErr);
-      showToast("❌ Saved photo but DB update failed: " + dbErr.message);
-    } else {
-      setAvatarUrl(url);
-      showToast("✅ Profile picture updated!");
-    }
-    setUploadProgress(100);
     setTimeout(() => { setUploadingPhoto(false); setUploadProgress(0); }, 800);
   };
 
